@@ -121,6 +121,12 @@ def claude_filter(prompt, label="claude", json_schema=None, timeout=600):
 
     if result.returncode != 0:
         log(f"{label} stdout (first 500): {result.stdout[:500]}")
+        try:
+            env = json.loads(result.stdout)
+            log(f"{label}: error from claude (subtype={env.get('subtype')}, "
+                f"api_error_status={env.get('api_error_status')}): {str(env.get('result'))[:500]}")
+        except (json.JSONDecodeError, AttributeError):
+            pass
         raise ClaudeFilterError(f"{label} failed (exit {result.returncode})")
 
     if not result.stdout.strip():
