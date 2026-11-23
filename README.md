@@ -69,6 +69,7 @@ pip install -r requirements.txt
 | File | What to change |
 |---|---|
 | `scripts/cron_update.py` | `CLAUDE` - path to your Claude CLI binary |
+| `scripts/cron_update.py` | `CODEX`, `CODEX_MODEL`, `OPENROUTER_MODEL`, `OPENROUTER_KEY_FILE` - fallback providers |
 | `scripts/cron_update.sh` | `PATH` and venv python path |
 | `scripts/backup_db.sh` | `DB` and `BACKUP_DIR` paths |
 | `scripts/arxiv-app.service` | `WorkingDirectory` and `ExecStart` paths |
@@ -145,6 +146,7 @@ Be specific about what matters to you. "3D reconstruction" is broad; "monocular 
 - **arXiv timing**: RSS updates Sun-Thu around 20:00 ET. The feed is often stale or empty at 04:00 and sometimes not filled until ~09:00. arXiv can also re-date the feed before refilling it, so the run also treats a feed as stale when every paper in it was in the last ingested feed (`paper_ids` in `data/last_run.json`). On weekdays the run re-checks every 15 minutes until 11:00 (`FETCH_POLL_INTERVAL`, `FETCH_DEADLINE`). A lock (`data/cron.lock`) makes later cron runs skip while an earlier one is still polling. The 12:00 and 17:00 runs top up late papers.
 - **Monday batches**: Weekends accumulate 500+ papers. Stage 1 splits these into parallel batches automatically.
 - **Claude rate limits**: The pipeline uses `backoff` for exponential retries. If you hit session limits (429), the extra cron runs will catch up later.
+- **Fallback providers**: if Claude still fails after its retries (e.g. out of usage), each batch falls back to the Codex CLI (`CODEX_MODEL`, default `gpt-6.2-sol`), then to OpenRouter (`OPENROUTER_MODEL`, default `deepseek/deepseek-v4.1-flash-1017`). OpenRouter needs `OPENROUTER_API_KEY` in `~/.secrets/arxiv-openrouter.env` and is skipped without it. The log marks fallback answers with `FALLBACK` and lists them before the final line.
 - **Claude auth**: The CLI auth can expire. If you see 401 errors in the cron log, run `claude /login` manually.
 - **Thumbnails**: Scraped from project pages and arXiv HTML as a fallback. Saved locally to `app/static/thumbs/` so they survive if the source goes down.
 

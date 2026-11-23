@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily arXiv paper fetch + Claude filtering + ingestion.
+"""Daily arXiv paper fetch + LLM filtering (Claude, falling back to Codex then OpenRouter) + ingestion.
 
 Usage:
     python3 cron_update.py [YYYY-MM-DD] [--model MODEL]
@@ -13,8 +13,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,6 +32,11 @@ DEBUG_DIR = os.path.join(ROOT_DIR, "data", "debug")
 STATE_FILE = os.path.join(ROOT_DIR, "data", "last_run.json")
 CLAUDE = "/home/charlie/.local/bin/claude"
 CLAUDE_MODEL = "claude-sonnet-4-6"
+# Fallbacks when Claude fails (e.g. out of usage): Codex, then OpenRouter.
+CODEX = "/home/charlie/.local/bin/codex"
+CODEX_MODEL = "gpt-6.2-sol"
+OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+OPENROUTER_KEY_FILE = os.path.expanduser("~/.secrets/arxiv-openrouter.env")
 ARXIV_RSS_URL = "https://rss.arxiv.org/rss/cs.CV"
 LOCK_FILE = os.path.join(ROOT_DIR, "data", "cron.lock")
 # On weekdays, when the feed is stale or empty, re-check every FETCH_POLL_INTERVAL
@@ -41,6 +48,8 @@ FETCH_DEADLINE = dtime(11, 0)
 # Labels of Claude batches that failed after retries in this run. A run with any
 # failures ends with a FAILED line and exit 1 so the dashboard goes red.
 failed_batches = []
+# "label=provider" for batches answered by a fallback provider in this run.
+fallback_used = []
 
 sys.path.insert(0, os.path.join(ROOT_DIR, "app"))
 
@@ -88,8 +97,12 @@ class ClaudeFilterError(RuntimeError):
     pass
 
 
+class LLMUnavailable(RuntimeError):
+    """A provider that isn't configured; skip it without retrying."""
+
+
 def _on_backoff(details):
-    log(f"claude: retry #{details['tries']} after {details['wait']:.1f}s — {details['exception']}")
+    log(f"{details['target'].__name__}: retry #{details['tries']} after {details['wait']:.1f}s — {details['exception']}")
 
 
 @backoff.on_exception(
@@ -159,6 +172,123 @@ def claude_filter(prompt, label="claude", json_schema=None, timeout=600):
         raise ClaudeFilterError(f"{label} missing result in JSON envelope")
 
 
+def strict_schema(schema):
+    """Copy a JSON schema into OpenAI strict form: every object closed, every property required."""
+    if isinstance(schema, list):
+        return [strict_schema(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: strict_schema(v) for k, v in schema.items()}
+    if out.get("type") == "object" and "properties" in out:
+        out["required"] = list(out["properties"])
+        out["additionalProperties"] = False
+    return out
+
+
+@backoff.on_exception(
+    backoff.expo,
+    (ClaudeFilterError, subprocess.TimeoutExpired),
+    max_tries=3,
+    on_backoff=_on_backoff,
+)
+def codex_filter(prompt, label="codex", json_schema=None, timeout=600):
+    """Run codex exec with a JSON output schema (first fallback)."""
+    log(f"{label}: sending {len(prompt):,} chars to codex {CODEX_MODEL} (timeout={timeout}s)...")
+    with tempfile.TemporaryDirectory(prefix="arxiv-codex-") as tmp:
+        out_file = os.path.join(tmp, "out.json")
+        cmd = [CODEX, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
+               "-m", CODEX_MODEL, "-C", tmp, "-o", out_file]
+        if json_schema:
+            schema_file = os.path.join(tmp, "schema.json")
+            with open(schema_file, "w") as f:
+                json.dump(strict_schema(json_schema), f)
+            cmd += ["--output-schema", schema_file]
+        cmd.append("-")
+        result = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+        log(f"{label}: codex exit code {result.returncode}")
+        output = ""
+        if os.path.exists(out_file):
+            with open(out_file) as f:
+                output = f.read()
+    if result.returncode != 0 or not output.strip():
+        log(f"{label}: codex stderr (last 800): {result.stderr[-800:]}")
+        raise ClaudeFilterError(f"{label} codex failed (exit {result.returncode})")
+    try:
+        return json.loads(output) if json_schema else output
+    except json.JSONDecodeError:
+        log(f"{label}: codex output not JSON (first 500): {output[:500]}")
+        raise ClaudeFilterError(f"{label} codex returned invalid JSON")
+
+
+def openrouter_key():
+    """This project's own OpenRouter key, or None if it hasn't been set up."""
+    try:
+        with open(OPENROUTER_KEY_FILE) as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                if key == "OPENROUTER_API_KEY" and value:
+                    return value.strip().strip('"\'')
+    except FileNotFoundError:
+        pass
+    return None
+
+
+@backoff.on_exception(
+    backoff.expo,
+    (ClaudeFilterError, urllib.error.URLError, TimeoutError),
+    max_tries=3,
+    on_backoff=_on_backoff,
+)
+def openrouter_filter(prompt, label="openrouter", json_schema=None, timeout=600):
+    """Call OpenRouter chat completions with a strict JSON schema (second fallback)."""
+    key = openrouter_key()
+    if not key:
+        raise LLMUnavailable(f"no OpenRouter key in {OPENROUTER_KEY_FILE}")
+    log(f"{label}: sending {len(prompt):,} chars to openrouter {OPENROUTER_MODEL} (timeout={timeout}s)...")
+    body = {"model": OPENROUTER_MODEL, "messages": [{"role": "user", "content": prompt}]}
+    if json_schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "result", "strict": True, "schema": strict_schema(json_schema)}}
+        body["provider"] = {"require_parameters": True}
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions", data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                 "X-Title": "arxiv-filter"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:500].decode(errors="replace")
+        log(f"{label}: openrouter HTTP {e.code}: {detail}")
+        raise ClaudeFilterError(f"{label} openrouter HTTP {e.code}")
+    try:
+        content = data["choices"][0]["message"]["content"]
+        return json.loads(content) if json_schema else content
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        log(f"{label}: unexpected openrouter response (first 500): {json.dumps(data)[:500]}")
+        raise ClaudeFilterError(f"{label} openrouter returned no usable output")
+
+
+LLM_PROVIDERS = [("claude", claude_filter), ("codex", codex_filter), ("openrouter", openrouter_filter)]
+
+
+def llm_filter(prompt, label="llm", json_schema=None, timeout=600):
+    """Try Claude, then Codex, then OpenRouter; each provider gets its own retries."""
+    errors = []
+    for name, fn in LLM_PROVIDERS:
+        try:
+            result = fn(prompt, label=label, json_schema=json_schema, timeout=timeout)
+        except Exception as e:
+            log(f"{label}: {name} unavailable — {e}")
+            errors.append(f"{name}: {e}")
+            continue
+        if errors:
+            log(f"{label}: FALLBACK — answered by {name} after {'; '.join(errors)}")
+            fallback_used.append(f"{label}={name}")
+        return result
+    raise ClaudeFilterError(f"{label}: all providers failed ({'; '.join(errors)})")
+
+
 # JSON schemas for structured output
 
 STAGE1_SCHEMA = {
@@ -221,7 +351,7 @@ def _stage1_batch(batch, batch_idx, month_prefix, criteria):
         f"Only exclude papers clearly outside the criteria. "
         f"A second stage will read abstracts and make the final call."
     )
-    result = claude_filter(prompt, label=label, json_schema=STAGE1_SCHEMA)
+    result = llm_filter(prompt, label=label, json_schema=STAGE1_SCHEMA)
     return result["candidate_ids"]
 
 
@@ -283,7 +413,7 @@ def _stage2_batch(batch, batch_idx, criteria):
         f"plus relevance_tier (high/moderate) and relevance_summary (one line). "
         f"Exclude revisions."
     )
-    result = claude_filter(prompt, label=label, json_schema=STAGE2_PAPER_SCHEMA, timeout=600)
+    result = llm_filter(prompt, label=label, json_schema=STAGE2_PAPER_SCHEMA, timeout=600)
     return result["papers"]
 
 
@@ -582,6 +712,8 @@ def main():
     except Exception as e:
         log(f"Coverage check failed: {e}")
 
+    if fallback_used:
+        log(f"Fallback providers used: {', '.join(sorted(fallback_used))}")
     if failed_batches:
         log_separator(f"FAILED ({len(failed_batches)} filter batch(es): {', '.join(sorted(failed_batches))})")
         sys.exit(1)

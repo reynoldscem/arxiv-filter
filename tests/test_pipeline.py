@@ -118,3 +118,74 @@ def test_last_run_saves_paper_ids(tmp_path, monkeypatch):
     monkeypatch.setattr(cron_update, "STATE_FILE", str(tmp_path / "last_run.json"))
     cron_update.save_last_run("2026-11-10", "2026-11-10", ["b", "a"])
     assert cron_update.load_last_run()["paper_ids"] == ["a", "b"]
+
+
+def test_strict_schema_closes_objects_and_requires_all():
+    s = cron_update.strict_schema(cron_update.STAGE2_PAPER_SCHEMA)
+    item = s["properties"]["papers"]["items"]
+    assert item["additionalProperties"] is False
+    assert set(item["required"]) == set(item["properties"])
+    assert "comment" not in cron_update.STAGE2_PAPER_SCHEMA["properties"]["papers"]["items"]["required"]
+
+
+def _provider(name, calls, result=None):
+    def fn(prompt, label, json_schema, timeout):
+        calls.append(name)
+        if result is None:
+            raise cron_update.ClaudeFilterError(f"{name} down")
+        return result
+    return fn
+
+
+@pytest.mark.parametrize("working,expected_calls,expected_fallback", [
+    ("claude", ["claude"], []),
+    ("codex", ["claude", "codex"], ["stage1[0]=codex"]),
+    ("openrouter", ["claude", "codex", "openrouter"], ["stage1[0]=openrouter"]),
+])
+def test_llm_filter_falls_back_in_order(monkeypatch, working, expected_calls, expected_fallback):
+    calls = []
+    monkeypatch.setattr(cron_update, "fallback_used", [])
+    monkeypatch.setattr(cron_update, "LLM_PROVIDERS", [
+        (n, _provider(n, calls, {"candidate_ids": []} if n == working else None))
+        for n in ("claude", "codex", "openrouter")])
+    assert cron_update.llm_filter("p", label="stage1[0]") == {"candidate_ids": []}
+    assert calls == expected_calls
+    assert cron_update.fallback_used == expected_fallback
+
+
+def test_llm_filter_all_fail_raises(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cron_update, "LLM_PROVIDERS", [(n, _provider(n, calls)) for n in ("claude", "codex")])
+    with pytest.raises(cron_update.ClaudeFilterError):
+        cron_update.llm_filter("p", label="x")
+    assert calls == ["claude", "codex"]
+
+
+def test_openrouter_without_key_is_skipped(tmp_path, monkeypatch):
+    monkeypatch.setattr(cron_update, "OPENROUTER_KEY_FILE", str(tmp_path / "missing.env"))
+    with pytest.raises(cron_update.LLMUnavailable):
+        cron_update.openrouter_filter("p", json_schema=cron_update.STAGE1_SCHEMA)
+
+
+def test_openrouter_parses_structured_content(tmp_path, monkeypatch):
+    key_file = tmp_path / "k.env"
+    key_file.write_text("OPENROUTER_API_KEY=test-key\n")
+    monkeypatch.setattr(cron_update, "OPENROUTER_KEY_FILE", str(key_file))
+    sent = {}
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, *a): return json.dumps({"choices": [{"message": {"content": '{"candidate_ids": ["2611.00001"]}'}}]}).encode()
+
+    def fake_urlopen(req, timeout):
+        sent["body"] = json.loads(req.data)
+        sent["auth"] = req.get_header("Authorization")
+        return Resp()
+
+    monkeypatch.setattr(cron_update.urllib.request, "urlopen", fake_urlopen)
+    out = cron_update.openrouter_filter.__wrapped__("p", json_schema=cron_update.STAGE1_SCHEMA)
+    assert out == {"candidate_ids": ["2611.00001"]}
+    assert sent["auth"] == "Bearer test-key"
+    assert sent["body"]["model"] == cron_update.OPENROUTER_MODEL
+    assert sent["body"]["response_format"]["json_schema"]["strict"] is True
