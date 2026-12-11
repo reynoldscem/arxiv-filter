@@ -129,6 +129,35 @@ Add to your crontab (`crontab -e`):
 
 The pipeline is idempotent - re-running for the same date won't duplicate papers.
 
+## Release watch
+
+`scripts/release_watch.py` tracks chosen papers until their code and data come out.
+Cron runs it at 08:30 daily through `cronrun arxiv-release-watch`, and its log is `data/logs/release_watch.log`.
+
+```bash
+PY=~/.virtualenvs/arxiv-app/bin/python3
+$PY scripts/release_watch.py add 2612.16161 --notify --wants code+data --note "why"
+$PY scripts/release_watch.py add-date 2026-12-11   # every paper from one day's batch
+$PY scripts/release_watch.py list [--all]
+$PY scripts/release_watch.py check [IDS] [--no-push]
+```
+
+Each check makes a few requests per paper, about 1 s apart: the project page, the GitHub API for linked repos (via `gh`, including the repo behind a `*.github.io` page) and Hugging Face's arXiv-linked repos.
+Files in project-page repos are ignored, since they are web assets, but their text, releases and links still count.
+The first check only records a baseline.
+After that, any signal not seen before goes into `release_events` and appears under "Release watch" on the daily page:
+- the project page going live
+- code, weights or data files appearing
+- a GitHub release
+- a Hugging Face model, dataset or Space
+- a download link
+- "coming soon" text disappearing
+
+The phone gets a push (`notify-phone`) only for data-like signals on papers marked notify.
+Dataset papers about panoramas or construction scans are marked notify automatically.
+A paper leaves the watch once it is fully released (code, plus data for `code+data` papers, and no "coming soon" text), or after 90 days.
+The run exits 1 if any paper's check fails.
+
 ## Customising filter criteria
 
 `filter_criteria.md` is passed directly to Claude as context. Structure it however you like - the example includes:

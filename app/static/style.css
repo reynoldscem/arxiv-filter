@@ -365,3 +365,11 @@ h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
     margin-top: 2rem;
     text-align: center;
 }
+
+/* Release watch digest */
+.release-events { list-style: none; padding: 0; margin: 0 0 1rem; }
+.release-events li { padding: 0.35rem 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; line-height: 1.4; }
+.release-kind { font-weight: 600; margin-right: 0.35rem; }
+.release-paper { color: var(--muted, #777); }
+.release-events a { color: var(--accent); }
+.release-paper a { color: var(--muted); }

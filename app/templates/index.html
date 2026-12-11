@@ -31,6 +31,20 @@
     </div>
 </div>
 
+{% if releases %}
+<h2 class="tier-heading tier-releases">Release watch ({{ releases|length }})</h2>
+<ul class="release-events">
+    {% for e in releases %}
+    <li>
+        <span class="release-kind">{{ e.kind }}</span>
+        {% if e.url %}<a href="{{ e.url }}">{{ e.detail or e.url }}</a>{% elif e.detail %}{{ e.detail }}{% endif %}
+        <span class="release-paper">· <a href="https://arxiv.org/abs/{{ e.arxiv_id }}">{{ e.title or e.arxiv_id }}</a>
+        {% if e.day != current_date %}({{ e.day }}){% endif %}</span>
+    </li>
+    {% endfor %}
+</ul>
+{% endif %}
+
 {% if papers %}
 <p class="count">{{ papers|length }} paper{{ 's' if papers|length != 1 else '' }}</p>
 

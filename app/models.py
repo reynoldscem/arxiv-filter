@@ -61,6 +61,31 @@ def init_db():
     if "project_url" not in columns:
         conn.execute("ALTER TABLE papers ADD COLUMN project_url TEXT")
 
+    # Release watch: papers whose code/data we're waiting for (scripts/release_watch.py)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS release_watch (
+            arxiv_id TEXT PRIMARY KEY,
+            added_at TEXT NOT NULL,
+            wants TEXT NOT NULL DEFAULT 'code',
+            notify INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'watching',
+            state TEXT,
+            last_checked TEXT,
+            note TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS release_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            arxiv_id TEXT NOT NULL,
+            day TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            detail TEXT,
+            url TEXT
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -241,5 +266,18 @@ def get_papers_missing_thumbnails():
         SELECT arxiv_id, comment, abstract FROM papers
         WHERE thumbnail IS NULL
     """).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_release_events(day_from, day_to=None):
+    """Release-watch events detected on day_from (through day_to, inclusive), with paper titles."""
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT e.*, p.title FROM release_events e
+        LEFT JOIN papers p ON p.arxiv_id = e.arxiv_id
+        WHERE e.day >= ? AND e.day <= ?
+        ORDER BY e.detected_at, e.id
+    """, (day_from, day_to or day_from)).fetchall()
     conn.close()
     return [dict(r) for r in rows]

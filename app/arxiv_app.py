@@ -9,6 +9,7 @@ from models import (
     get_available_dates,
     get_favourites,
     get_papers_by_date,
+    get_release_events,
     init_db,
     insert_papers,
     toggle_dismissed,
@@ -80,13 +81,16 @@ def index():
         latest = dates[0]["date_added"]
         papers = get_papers_by_date(latest)
         current_date = latest
+        # Release events since the latest batch (covers weekends with no new papers).
+        releases = get_release_events(latest, date.today().isoformat())
     else:
         papers = []
         current_date = date.today().isoformat()
+        releases = get_release_events(current_date)
     prev_date, next_date = _date_nav(current_date, dates)
     return render_template(
         "index.html", papers=papers, current_date=current_date, dates=dates,
-        prev_date=prev_date, next_date=next_date,
+        prev_date=prev_date, next_date=next_date, releases=releases,
     )
 
 
@@ -102,7 +106,7 @@ def papers_by_date(date_str):
     prev_date, next_date = _date_nav(date_str, dates)
     return render_template(
         "index.html", papers=papers, current_date=date_str, dates=dates,
-        prev_date=prev_date, next_date=next_date,
+        prev_date=prev_date, next_date=next_date, releases=get_release_events(date_str),
     )
 
 
