@@ -43,3 +43,23 @@ def test_db_fields_take_priority_and_dedupe():
         ("project", "https://foo.github.io/"),
         ("code", "https://github.com/foo/bar"),
     ]
+
+
+FRONT_MATTER_HTML = """<html><body><nav><a href="https://info.arxiv.org/help">Help</a></nav>
+<article class="ltx_document">
+<h1 class="ltx_title">Some Method</h1>
+<span class="ltx_contact ltx_role_email"><a href="mailto:a@example.comhttps://someone.github.io/SomeMethod/">a@example.comhttps://someone.github.io/SomeMethod/</a></span>
+<div class="ltx_abstract">We release code at <a href="https://github.com/someone/somemethod">https://github.com/someone/somemethod</a>.</div>
+<section id="S1">Built on <a href="https://github.com/other/baseline">baseline</a>.</section>
+<section id="bib" class="ltx_bibliography"><a href="https://doi.org/10.1/x">x</a></section>
+</article>
+<footer><a href="https://github.com/arXiv/html_feedback/issues">feedback</a></footer></body></html>"""
+
+
+def test_front_matter_urls_finds_mangled_email_link_and_skips_body():
+    from fetch_thumbnails import front_matter_urls, classify_urls
+    urls = front_matter_urls(FRONT_MATTER_HTML)
+    assert urls == ["https://someone.github.io/SomeMethod/", "https://github.com/someone/somemethod"]
+    project, code = classify_urls(" ".join(urls))
+    assert project == ["https://someone.github.io/SomeMethod/"]
+    assert code == ["https://github.com/someone/somemethod"]

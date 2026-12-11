@@ -118,6 +118,39 @@ def classify_urls(*text_sources):
     return project_urls, code_urls
 
 
+# URLs inside HTML: stop at quotes, tags and brackets so href="..." and
+# mangled mailto:...https://... links both come out clean.
+HTML_URL_RE = re.compile(r'https?://[^\s"\'<>()\[\]{}]+')
+IGNORED_FRONT_MATTER_HOSTS = (
+    "arxiv.org", "doi.org", "creativecommons.org", "orcid.org", "w3.org",
+    "nist.gov", "github.com/brucemiller/LaTeXML", "github.com/arXiv/",
+)
+
+
+def arxiv_html_front_matter(html):
+    """Title, authors and abstract of an arXiv HTML page: up to the first section or bibliography."""
+    start = html.find("<article")
+    if start < 0:
+        return ""
+    end = len(html)
+    for marker in ("<section", 'class="ltx_bibliography'):
+        i = html.find(marker, start)
+        if i >= 0:
+            end = min(end, i)
+    return html[start:end]
+
+
+def front_matter_urls(html):
+    """Project/code URLs from an arXiv HTML page's front matter (not its references)."""
+    from html import unescape
+    urls = []
+    for u in HTML_URL_RE.findall(unescape(arxiv_html_front_matter(html))):
+        clean = u.rstrip(".,;:")
+        if clean not in urls and not any(h in clean for h in IGNORED_FRONT_MATTER_HOSTS):
+            urls.append(clean)
+    return urls
+
+
 def fetch_page(page_url):
     """Fetch a project page and return the HTML."""
     try:
@@ -267,11 +300,16 @@ def download_image(img_url, arxiv_id):
         return None
 
 
-def fetch_arxiv_html_thumbnail(arxiv_id):
-    """Fallback: grab figure 1 from arXiv's HTML rendering."""
-    html_url = f"https://arxiv.org/html/{arxiv_id}v1"
+def arxiv_html_url(arxiv_id):
+    return f"https://arxiv.org/html/{arxiv_id}v1"
+
+
+def fetch_arxiv_html_thumbnail(arxiv_id, html=None):
+    """Fallback: grab figure 1 from arXiv's HTML rendering (html: page already fetched)."""
+    html_url = arxiv_html_url(arxiv_id)
     print(f"  {arxiv_id}: trying arXiv HTML fallback ({html_url})")
-    html = fetch_page(html_url)
+    if html is None:
+        html = fetch_page(html_url)
     if not html:
         return False
 
@@ -335,6 +373,16 @@ def fetch_thumbnail_for_paper(arxiv_id, comment, abstract=None):
     got_thumb = False
     got_code = False
 
+    # Step 0: No links in the abstract/comment — look in the paper's own front matter
+    # (author block, footnotes), e.g. a project page mangled into an author's email.
+    arxiv_html = None
+    if not project_urls and not code_urls:
+        arxiv_html = fetch_page(arxiv_html_url(arxiv_id))
+        if arxiv_html:
+            project_urls, code_urls = classify_urls(" ".join(front_matter_urls(arxiv_html)))
+            for u in project_urls + code_urls:
+                print(f"  {arxiv_id}: found link in arXiv HTML front matter: {u}")
+
     # Step 1: Store any code URLs found directly in text
     for url in code_urls:
         print(f"  {arxiv_id}: found code URL: {url}")
@@ -388,7 +436,7 @@ def fetch_thumbnail_for_paper(arxiv_id, comment, abstract=None):
 
     # Step 4: Fallback — arXiv HTML rendering (figure 1)
     if not got_thumb:
-        got_thumb = fetch_arxiv_html_thumbnail(arxiv_id)
+        got_thumb = fetch_arxiv_html_thumbnail(arxiv_id, html=arxiv_html or None)
 
     return got_thumb or got_code
 
